@@ -20,12 +20,19 @@ deterministic rule engine, and the response says which one ran via ai_model
 ("claude-…", "gpt-4o-mini" or "fallback-rules"). API keys never leave the server
 and are never returned or logged.
 
+Per-IP free limit: POST /api/analyze-url allows DAILY_IP_LIMIT (env, default 5)
+real AI generations per client IP (X-Forwarded-For first hop, else remote_addr)
+in a sliding 24-hour window. Only actual AI calls (AI cache miss) are counted;
+over the limit it answers HTTP 429 {"error": "rate_limit", "message": ...} and
+never calls Claude/OpenAI. /healthz, /api/load and /api/waitlist are not limited.
+
 Only Flask, requests and the Python standard library are used.
 """
 
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -77,6 +84,103 @@ UA = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 )
 
+# ---------------------------------------------------------------------------
+# Per-IP daily AI generation limit (protects the Anthropic/OpenAI bill)
+# ---------------------------------------------------------------------------
+# Sliding 24-hour window of counted AI calls per client IP. Only requests that
+# would make a real (billed) AI call — i.e. an AI cache miss while a provider key
+# is configured — are counted. Cache hits, rule-engine-only responses and the
+# /healthz, /api/load and /api/waitlist routes are never limited.
+# DAILY_IP_LIMIT env var overrides the default of 5; 0 disables the limit.
+
+def _env_nonneg_int(name, default):
+    try:
+        raw = os.environ.get(name, "").strip()
+        return max(0, int(raw)) if raw else default
+    except (TypeError, ValueError):
+        return default
+
+
+DAILY_IP_LIMIT = _env_nonneg_int("DAILY_IP_LIMIT", 5)
+RATE_LIMIT_WINDOW = 24 * 60 * 60  # seconds (sliding window)
+_RATE_LIMIT_MAX_BUCKETS = 10000
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_HITS = {}  # client IP -> [unix timestamps of counted AI calls]
+
+
+def _rate_now():
+    return time.time()
+
+
+def client_ip():
+    """Client IP for rate limiting: first X-Forwarded-For hop (Render proxy), else remote_addr."""
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        first = fwd.split(",")[0].strip()
+        if first:
+            return first
+    return (request.remote_addr or "unknown").strip()
+
+
+def rate_limit_used(ip, now=None):
+    """Number of counted AI generations in this IP's current 24h window."""
+    if now is None:
+        now = _rate_now()
+    cutoff = now - RATE_LIMIT_WINDOW
+    return len([t for t in _RATE_LIMIT_HITS.get(ip, []) if t > cutoff])
+
+
+def rate_limit_reserve(ip):
+    """Atomically check the IP's window and record one AI call.
+
+    Returns (allowed, used, retry_after_seconds). When the limit is already reached
+    nothing is recorded; allowed is False and retry_after is the seconds until the
+    oldest counted call leaves the window.
+    """
+    limit = DAILY_IP_LIMIT
+    if limit <= 0:
+        return True, 0, 0
+    now = _rate_now()
+    cutoff = now - RATE_LIMIT_WINDOW
+    with _RATE_LIMIT_LOCK:
+        hits = [t for t in _RATE_LIMIT_HITS.get(ip, []) if t > cutoff]
+        if len(hits) >= limit:
+            _RATE_LIMIT_HITS[ip] = hits
+            retry_after = max(1, int(math.ceil(hits[0] + RATE_LIMIT_WINDOW - now)))
+            return False, len(hits), retry_after
+        hits.append(now)
+        _RATE_LIMIT_HITS[ip] = hits
+        if len(_RATE_LIMIT_HITS) > _RATE_LIMIT_MAX_BUCKETS:
+            # Keep memory bounded: drop the least recently active IP bucket.
+            oldest_ip = min(_RATE_LIMIT_HITS, key=lambda k: _RATE_LIMIT_HITS[k][-1])
+            if oldest_ip != ip:
+                _RATE_LIMIT_HITS.pop(oldest_ip, None)
+        return True, len(hits), 0
+
+
+def reset_rate_limits():
+    """Clear every per-IP counter (used by tests)."""
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_HITS.clear()
+
+
+RATE_LIMIT_MESSAGES = {
+    "en": "Daily free limit reached ({limit} AI generations per IP in 24 hours). Try again in about {hours}h.",
+    "ko": "무료 일일 한도(IP당 24시간 {limit}회)를 초과했습니다. 약 {hours}시간 후에 다시 시도해 주세요.",
+    "ja": "1日の無料上限（IPあたり24時間で{limit}回）に達しました。約{hours}時間後に再度お試しください。",
+    "zh": "已达到每日免费上限（每个 IP 24 小时内 {limit} 次）。请在约 {hours} 小时后重试。",
+    "ar": "تم بلوغ الحد المجاني اليومي ({limit} مرات لكل IP خلال 24 ساعة). يُرجى المحاولة بعد نحو {hours} ساعة.",
+    "es": "Se alcanzó el límite gratuito diario ({limit} generaciones por IP en 24 horas). Inténtalo de nuevo en unas {hours} h.",
+    "fr": "Limite gratuite quotidienne atteinte ({limit} générations par IP sur 24 h). Réessayez dans environ {hours} h.",
+    "de": "Tageslimit erreicht ({limit} kostenlose KI-Generierungen pro IP in 24 Stunden). Versuche es in etwa {hours} h erneut.",
+}
+
+
+def _rate_limit_message(lang, limit, retry_after):
+    hours = max(1, int(math.ceil(retry_after / 3600.0)))
+    tpl = RATE_LIMIT_MESSAGES.get(lang) or RATE_LIMIT_MESSAGES["en"]
+    return tpl.format(limit=limit, hours=hours)
+
 
 # ---------------------------------------------------------------------------
 # /api/load — static, consistent JSON only
@@ -96,6 +200,8 @@ def load():
         ai_provider=("anthropic" if ANTHROPIC_API_KEY else ("openai" if OPENAI_API_KEY else AI_MODEL_FALLBACK)),
         beta_mode=BETA_MODE,
         waitlist_file=bool(WAITLIST_FILE),
+        daily_ip_limit=DAILY_IP_LIMIT,
+        rate_limit_window_seconds=RATE_LIMIT_WINDOW,
     )
 
 
@@ -2709,6 +2815,21 @@ def analyze_url():
         if cached_ai is not None:
             ai_content, ai_model_name = cached_ai
         else:
+            # A real (billed) AI call is about to happen: count it against this IP's
+            # 24-hour free quota first. Over the limit → 429 and no Claude/OpenAI call.
+            allowed, used, retry_after = rate_limit_reserve(client_ip())
+            if not allowed:
+                limited = jsonify(
+                    ok=False,
+                    error="rate_limit",
+                    message=_rate_limit_message(lang, DAILY_IP_LIMIT, retry_after),
+                    limit=DAILY_IP_LIMIT,
+                    used=used,
+                    retry_after=retry_after,
+                )
+                limited.status_code = 429
+                limited.headers["Retry-After"] = str(retry_after)
+                return limited
             ai_content, ai_model_name = None, None
             # Claude first when configured; OpenAI is the optional fallback.
             if ANTHROPIC_API_KEY:

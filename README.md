@@ -42,7 +42,7 @@ PORT=5000 python3 app.py          # http://localhost:5000 (프론트 + API 동�
 
 1. [render.com](https://render.com) → **New → Blueprint** 에서 이 저장소를 연결하면 루트의 `render.yaml`이 `hookflow-web` 웹 서비스를 자동 생성합니다.  
    (또는 **New → Web Service** → Runtime: Python 3 → Build Command `pip install -r requirements.txt` → Start Command `gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 30` → Health Check Path `/healthz`)
-2. 환경변수(선택): `ANTHROPIC_API_KEY`(Claude API — 설정 시 우선 사용), `ANTHROPIC_MODEL`(기본 `claude-haiku-4-5-20251001`), `OPENAI_API_KEY`(대체용, 없어도 규칙 기반 폴백으로 정상 동작), `BETA_MODE=1`(기본값), `WAITLIST_FILE`(기본 `./waitlist.json`).
+2. 환경변수(선택): `ANTHROPIC_API_KEY`(Claude API — 설정 시 우선 사용), `ANTHROPIC_MODEL`(기본 `claude-haiku-4-5-20251001`), `OPENAI_API_KEY`(대체용, 없어도 규칙 기반 폴백으로 정상 동작), `BETA_MODE=1`(기본값), `WAITLIST_FILE`(기본 `./waitlist.json`), `DAILY_IP_LIMIT`(IP당 24시간 실제 AI 생성 횟수 제한, 기본 `5` · `0`이면 해제).
 3. Deploy → `https://<service>.onrender.com` 발급. `/` 에서 사이트, `/api/*` 에서 API가 같은 도메인으로 동작합니다.
 
 > **중요 · 무료 인스턴스의 파일 시스템은 재배포·재시작 시 초기화됩니다.** `waitlist.json`은 2주 테스트 동안 주기적으로 내려받아 백업하세요: `https://<service>.onrender.com/api/waitlist` (카운트만 확인) · 대시보드 Shell에서 `cat waitlist.json`.  
@@ -225,8 +225,8 @@ DNS 전파는 보통 몇 분~최대 24시간입니다.
 | --- | --- | --- |
 | GET | `/` · `/index.html` | `index.html` 서빙 (Render 등 단일 서비스 배포용; Vercel/Cloudflare 정적 배포와 병행 가능) |
 | GET | `/healthz` | `{"ok": true}` — 호스팅 헬스 체크 (Render `healthCheckPath`) |
-| GET | `/api/load` | 고정 JSON `{"ok": true, "live_backend": true, ..., "channels": [...], "openai_configured": bool, "anthropic_configured": bool, "ai_provider": "anthropic\|openai\|fallback-rules", "beta_mode": bool}` (타임스탬프·랜덤값 없음) |
-| POST | `/api/analyze-url` | 요청 `{"url": "...", "lang": "en\|ko\|ja\|zh\|ar\|es\|fr\|de", "channel": "all\|reels\|tiktok\|shorts\|threads\|shopping\|amazon\|tiktok_shop\|x", "prompt": "선택 · 최대 400자"}` (모두 선택, 기본 `en`/`all`) → 10개 훅·25초 UGC 대본·경쟁사 불만 매트릭스를 요청 언어·채널에 맞춰 생성 |
+| GET | `/api/load` | 고정 JSON `{"ok": true, "live_backend": true, ..., "channels": [...], "openai_configured": bool, "anthropic_configured": bool, "ai_provider": "anthropic\|openai\|fallback-rules", "beta_mode": bool, "daily_ip_limit": N, "rate_limit_window_seconds": 86400}` (타임스탬프·랜덤값 없음) |
+| POST | `/api/analyze-url` | 요청 `{"url": "...", "lang": "en\|ko\|ja\|zh\|ar\|es\|fr\|de", "channel": "all\|reels\|tiktok\|shorts\|threads\|shopping\|amazon\|tiktok_shop\|x", "prompt": "선택 · 최대 400자"}` (모두 선택, 기본 `en`/`all`) → 10개 훅·25초 UGC 대본·경쟁사 불만 매트릭스를 요청 언어·채널에 맞춰 생성. **IP당 24시간 무료 AI 생성 `DAILY_IP_LIMIT`회(기본 5) 초과 시 HTTP 429 + `{"ok": false, "error": "rate_limit", "message": "...", "limit": 5, "used": 5, "retry_after": 초}`** 를 반환하고 Claude/OpenAI를 호출하지 않음 |
 | POST | `/api/contact` | 요청 `{"name", "email", "topic", "message"}` → 유효성 검증 후 접수 번호 `HF-YYYYMMDD-XXXX`와 `support_email` 반환 (오류 시 400 + `fields`) |
 | GET | `/api/waitlist` | 베타 집계만 반환: `{"ok": true, "beta_mode": true, "signup_count": N, "clicks": {"growth": n, "scale": n, "free": n, "undecided": n, "total": n}}` (이메일은 노출하지 않음) |
 | POST | `/api/waitlist` | 요청 `{"event": "click\|signup", "plan": "growth\|scale\|free\|undecided", "email": "...", "cycle": "monthly\|annual", "lang": "en|..."}` → `waitlist.json`에 기록. `click`은 플랜 클릭 카운트만 증가, `signup`은 이메일·플랜·시각(UTC ISO)을 저장(같은 이메일은 중복 없이 갱신)하고 대기 순번(`position`)을 반환. 잘못된 이메일은 400 + `fields.email` |
@@ -238,6 +238,7 @@ DNS 전파는 보통 몇 분~최대 24시간입니다.
 - **OpenAI(gpt-4o-mini) 대체 연동**: `ANTHROPIC_API_KEY`가 없고 `OPENAI_API_KEY`만 있으면 `https://api.openai.com/v1/chat/completions`(`model: gpt-4o-mini`, `response_format: {"type": "json_object"}`, `timeout: 8`)로 같은 프롬프트를 보냅니다.
 - 응답의 `ai_model`은 `"claude-haiku-4-5-20251001"`/`"gpt-4o-mini"`(실제 AI 생성) 또는 `"fallback-rules"`(규칙 기반)이며, `channel`과 `prompt`도 함께 에코됩니다. API 키는 응답·로그에 절대 노출하지 않습니다.
 - 같은 URL·언어·채널·요구사항 결과는 서버 메모리에 캐시되어 언어/채널 전환 시 재수집·재과금을 피합니다.
+- **IP당 일일 횟수 제한(폭주 과금 방지)**: `POST /api/analyze-url`은 클라이언트 IP(`X-Forwarded-For` 첫 번째 IP, 없으면 `request.remote_addr`)별로 슬라이딩 24시간 창에서 `DAILY_IP_LIMIT`(환경변수, 기본 `5`, `0`이면 해제)회까지 실제 AI 호출을 허용합니다. 과금이 나가는 실제 AI 호출(캐시 미스 + API 키 설정 상태)만 카운트하며, 캐시 히트·규칙 기반 폴백(키 없음)·URL 검증 오류(400)는 차감하지 않습니다. 한도 초과 시 `429` + `{"error": "rate_limit", "message": "...", "limit": 5, "used": 5, "retry_after": 초}` 와 `Retry-After` 헤더를 반환하고 Claude/OpenAI는 호출하지 않습니다. `GET /healthz`, `GET /api/load`, `GET·POST /api/waitlist`는 제한하지 않습니다. 카운터는 서버 메모리에만 있어 재배포·재시작 시 초기화됩니다.
 
 ### 동작
 
@@ -268,5 +269,6 @@ DNS 전파는 보통 몇 분~최대 24시간입니다.
 - 백엔드: `python3 scratch/hf-backend-test/test_app.py` (Flask `app.test_client()` — `/api/load`, 실제 공개 URL 2개, 예시 URL 3개, 8개 언어, 잘못된 URL·SSRF 거부, 결정성 검증)
 - 채널·OpenAI: `python3 scratch/hookflow-channel/test_channel.py`
 - Anthropic(Claude) 연동(모킹): `python3 scratch/hookflow-channel/test_anthropic.py`
+- IP당 일일 횟수 제한: `python3 scratch/hookflow-channel/test_rate_limit.py` (5회 허용→6회 429·Claude 미호출, XFF 첫 IP·remote_addr, 캐시 히트 무료, 키 없음 무제한, 400 무차감, `/healthz`·`/api/load`·`/api/waitlist` 개방, 24시간 창 만료, `DAILY_IP_LIMIT` 덮어쓰기·0 해제, 동시 요청 원자성)
 - 확장 기능: `python3 scratch/hookflow-channel/test_extended.py` (8개 언어 × 9개 채널, custom prompt, `/api/contact`, 칩·i18n·모달 마크업 검증)
 - 프론트엔드(과거 기록): `node --check scratch/hf-i18n/app.js`, `node scratch/hf-i18n/smoke.js`, `node scratch/hf-i18n/flow.js`, `node scratch/hf-i18n/live.js`
