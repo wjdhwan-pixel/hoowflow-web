@@ -11,6 +11,17 @@ POST /api/analyze-url   {"url": "...", "lang": "en|ko|ja|zh|ar|es|fr|de", "chann
 POST /api/contact       {"name", "email", "topic", "message"} → ticket HF-YYYYMMDD-XXXX
 GET  /api/waitlist      aggregate beta waitlist counters (no emails)
 POST /api/waitlist      {"event": "click|signup", "plan": "growth|scale|free|undecided", "email": "...", "cycle": "monthly|annual", "lang": "en|..."} → records demand-test clicks and beta waitlist emails in waitlist.json
+GET  /api/stats         current-session counters JSON (analyze count by mode, waitlist signups/clicks, permanent-log deliveries)
+
+Permanent log (PERMANENT_LOG_WEBHOOK env var): when set to a Google Apps Script
+web-app URL backed by a Google Sheet, every successful POST /api/analyze-url and
+every POST /api/waitlist (signup and click) is also posted there from a
+background thread (5 s timeout) so it survives free-host restarts. The Apps
+Script side appends the event to the sheet (Waitlist / Usage / Clicks tabs). On
+a waitlist signup it also emails wndhks95@gmail.com right away through MailApp.
+waitlist.json is still written exactly as before, and GET /api/stats reports
+the delivery counters. The webhook URL contains a shared key, so it is never
+returned by any route (only permanent_log_configured: true/false).
 
 Optional AI copy: when ANTHROPIC_API_KEY is set (preferred), the response copy is
 written live by Claude via the Anthropic Messages API (model claude-haiku-4-5 by
@@ -51,6 +62,11 @@ app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WAITLIST_FILE = os.environ.get("WAITLIST_FILE", "").strip() or os.path.join(BASE_DIR, "waitlist.json")
 BETA_MODE = os.environ.get("BETA_MODE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+# Permanent log webhook: a Google Apps Script web app (?k=<key>) that appends to a
+# Google Sheet and emails wndhks95@gmail.com on waitlist signups. Optional.
+PERMANENT_LOG_WEBHOOK = os.environ.get("PERMANENT_LOG_WEBHOOK", "").strip()
+PERMANENT_LOG_TIMEOUT = 5
 
 ALLOWED_LANGS = ("en", "ko", "ja", "zh", "ar", "es", "fr", "de")
 ALLOWED_CHANNELS = ("all", "reels", "tiktok", "shorts", "threads", "shopping", "amazon", "tiktok_shop", "x")
@@ -192,7 +208,7 @@ def load():
         ok=True,
         live_backend=True,
         service="hookflow",
-        endpoints=["/api/load", "/api/analyze-url", "/api/contact", "/api/waitlist"],
+        endpoints=["/api/load", "/api/analyze-url", "/api/contact", "/api/waitlist", "/api/stats"],
         languages=list(ALLOWED_LANGS),
         channels=list(ALLOWED_CHANNELS),
         openai_configured=bool(OPENAI_API_KEY),
@@ -200,9 +216,73 @@ def load():
         ai_provider=("anthropic" if ANTHROPIC_API_KEY else ("openai" if OPENAI_API_KEY else AI_MODEL_FALLBACK)),
         beta_mode=BETA_MODE,
         waitlist_file=bool(WAITLIST_FILE),
+        permanent_log_configured=bool(PERMANENT_LOG_WEBHOOK),
         daily_ip_limit=DAILY_IP_LIMIT,
         rate_limit_window_seconds=RATE_LIMIT_WINDOW,
     )
+
+
+# ---------------------------------------------------------------------------
+# Current-session stats + permanent log webhook delivery
+# ---------------------------------------------------------------------------
+
+_STATS_LOCK = threading.Lock()
+_STARTED_AT = time.time()
+_STARTED_AT_ISO = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+_STATS = {
+    "analyze_total": 0,
+    "analyze_live": 0,
+    "analyze_cache": 0,
+    "analyze_fallback": 0,
+    "analyze_ai": 0,
+    "analyze_ai_fallback": 0,
+    "waitlist_signups": 0,
+    "waitlist_clicks": 0,
+    "permanent_log_sent": 0,
+    "permanent_log_failed": 0,
+}
+
+
+def _stats_inc(key, n=1):
+    with _STATS_LOCK:
+        _STATS[key] = _STATS.get(key, 0) + n
+
+
+def _stats_snapshot():
+    with _STATS_LOCK:
+        return dict(_STATS)
+
+
+def reset_stats():
+    """Zero the session counters (used by tests)."""
+    with _STATS_LOCK:
+        for key in _STATS:
+            _STATS[key] = 0
+
+
+def _permanent_log(payload):
+    """Fire-and-forget POST of one event to the permanent log webhook.
+
+    Runs in a background thread with a 5 s timeout so the user response is never
+    slowed down or failed by the webhook. No-op when the env var is not set.
+    """
+    url = PERMANENT_LOG_WEBHOOK
+    if not url:
+        return
+
+    def _worker():
+        ok = False
+        try:
+            resp = requests.post(url, json=payload, timeout=PERMANENT_LOG_TIMEOUT)
+            ok = resp.status_code < 400
+        except requests.RequestException:
+            ok = False
+        _stats_inc("permanent_log_sent" if ok else "permanent_log_failed")
+
+    try:
+        threading.Thread(target=_worker, name="permanent-log", daemon=True).start()
+    except Exception:
+        _stats_inc("permanent_log_failed")
 
 
 # ---------------------------------------------------------------------------
@@ -2787,6 +2867,7 @@ def analyze_url():
         return jsonify(ok=False, error="Please enter a public product page URL (https://...)."), 400
 
     cached = _EXTRACT_CACHE.get(url)
+    was_cached = cached is not None
     if cached is not None:
         extracted, source = cached
     else:
@@ -2844,6 +2925,24 @@ def analyze_url():
                 _cache_put(_AI_CACHE, ai_key, (ai_content, ai_model_name))
         if ai_content is not None:
             _apply_ai_content(payload, ai_content, ai_model_name)
+
+    # Session stats + permanent Google Sheet log (fire-and-forget; never blocks the reply).
+    mode = "cache" if was_cached else ("live" if source == "live_page" else "fallback")
+    ai_model_used = payload.get("ai_model") or AI_MODEL_FALLBACK
+    _stats_inc("analyze_total")
+    _stats_inc("analyze_" + mode)
+    _stats_inc("analyze_ai" if ai_model_used != AI_MODEL_FALLBACK else "analyze_ai_fallback")
+    _permanent_log({
+        "type": "analyze_url",
+        "ts": _now_iso(),
+        "url": url,
+        "channel": channel,
+        "lang": lang,
+        "mode": mode,
+        "url_source": source,
+        "ai_model": ai_model_used,
+        "cached": bool(was_cached),
+    })
 
     resp = jsonify(payload)
     # keep the answer comfortably inside the 192 KB transport limit
@@ -2999,6 +3098,14 @@ def waitlist():
                 _waitlist_save(store)
             except OSError:
                 recorded = False
+        _stats_inc("waitlist_clicks")
+        _permanent_log({
+            "type": "waitlist_click",
+            "ts": _now_iso(),
+            "plan": plan,
+            "cycle": cycle,
+            "lang": lang,
+        })
         return jsonify(ok=True, event="click", plan=plan, recorded=recorded, total_clicks=store["clicks"]["total"])
 
     # signup: beta early-access email + selected plan + timestamp
@@ -3044,6 +3151,18 @@ def waitlist():
         except OSError:
             return jsonify(ok=False, error="Could not save your email. Please try again."), 503
 
+    _stats_inc("waitlist_signups")
+    _permanent_log({
+        "type": "waitlist_signup",
+        "ts": now,
+        "email": email_norm,
+        "plan": plan,
+        "cycle": cycle,
+        "lang": lang,
+        "status": status,
+        "position": position,
+    })
+
     return jsonify(
         ok=True,
         event="signup",
@@ -3053,6 +3172,39 @@ def waitlist():
         position=position,
         signup_count=len(store["signups"]),
         message="You're on the HookFlow Beta early-access list. We'll email you when the beta opens.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/stats — current-session counters (resets when the server restarts)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/stats")
+def stats():
+    with _WAITLIST_LOCK:
+        store = _waitlist_load()
+    snap = _stats_snapshot()
+    return jsonify(
+        ok=True,
+        session_started_at=_STARTED_AT_ISO,
+        uptime_seconds=int(time.time() - _STARTED_AT),
+        analyze_total=snap["analyze_total"],
+        analyze_by_mode={
+            "live": snap["analyze_live"],
+            "cache": snap["analyze_cache"],
+            "fallback": snap["analyze_fallback"],
+        },
+        analyze_ai=snap["analyze_ai"],
+        analyze_ai_fallback=snap["analyze_ai_fallback"],
+        waitlist_signups=len(store["signups"]),
+        waitlist_clicks=store["clicks"]["total"],
+        waitlist_clicks_by_plan=store["clicks"],
+        session_waitlist_signups=snap["waitlist_signups"],
+        session_waitlist_clicks=snap["waitlist_clicks"],
+        permanent_log_configured=bool(PERMANENT_LOG_WEBHOOK),
+        permanent_log_sent=snap["permanent_log_sent"],
+        permanent_log_failed=snap["permanent_log_failed"],
+        note="Counters cover this server session only (reset on restart). Waitlist counts come from waitlist.json; the permanent copy lives in Google Sheets.",
     )
 
 

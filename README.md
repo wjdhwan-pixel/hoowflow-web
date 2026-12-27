@@ -42,11 +42,17 @@ PORT=5000 python3 app.py          # http://localhost:5000 (프론트 + API 동�
 
 1. [render.com](https://render.com) → **New → Blueprint** 에서 이 저장소를 연결하면 루트의 `render.yaml`이 `hookflow-web` 웹 서비스를 자동 생성합니다.  
    (또는 **New → Web Service** → Runtime: Python 3 → Build Command `pip install -r requirements.txt` → Start Command `gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 30` → Health Check Path `/healthz`)
-2. 환경변수(선택): `ANTHROPIC_API_KEY`(Claude API — 설정 시 우선 사용), `ANTHROPIC_MODEL`(기본 `claude-haiku-4-5-20251001`), `OPENAI_API_KEY`(대체용, 없어도 규칙 기반 폴백으로 정상 동작), `BETA_MODE=1`(기본값), `WAITLIST_FILE`(기본 `./waitlist.json`), `DAILY_IP_LIMIT`(IP당 24시간 실제 AI 생성 횟수 제한, 기본 `5` · `0`이면 해제).
+2. 환경변수(선택): `ANTHROPIC_API_KEY`(Claude API — 설정 시 우선 사용), `ANTHROPIC_MODEL`(기본 `claude-haiku-4-5-20251001`), `OPENAI_API_KEY`(대체용, 없어도 규칙 기반 폴백으로 정상 동작), `BETA_MODE=1`(기본값), `WAITLIST_FILE`(기본 `./waitlist.json`), `DAILY_IP_LIMIT`(IP당 24시간 실제 AI 생성 횟수 제한, 기본 `5` · `0`이면 해제), `PERMANENT_LOG_WEBHOOK`(구글 시트 영구 저장·지메일 알림 웹훅 — Google Apps Script 웹앱 URL + `?k=<key>`).
 3. Deploy → `https://<service>.onrender.com` 발급. `/` 에서 사이트, `/api/*` 에서 API가 같은 도메인으로 동작합니다.
 
 > **중요 · 무료 인스턴스의 파일 시스템은 재배포·재시작 시 초기화됩니다.** `waitlist.json`은 2주 테스트 동안 주기적으로 내려받아 백업하세요: `https://<service>.onrender.com/api/waitlist` (카운트만 확인) · 대시보드 Shell에서 `cat waitlist.json`.  
 > 이메일 원본까지 남기려면 Render **Disk**(유료)를 마운트하고 `WAITLIST_FILE=/data/waitlist.json`을 설정하거나, 테스트 종료 전에 파일을 내려받으면 됩니다.
+>
+> **영구 저장 + 실시간 지메일 알림 (`PERMANENT_LOG_WEBHOOK`)**: `wndhks95@gmail.com` 구글 드라이브의 스프레드시트 **[HookFlow 대기자·사용로그](https://docs.google.com/spreadsheets/d/1oqyI3QCPrVTxeXPcwpKGkTAYogPvwRCMIpXHAqnXSTk/edit)** 에 바인딩된 Apps Script 프로젝트 `HookFlow 로그 웹훅`의 웹앱(`/exec?k=<key>`)을 이 환경변수에 넣으면, `POST /api/waitlist`(가입·클릭)와 `POST /api/analyze-url` 성공 시마다 백그라운드 스레드(`timeout=5`초)로 전송되어 재시작에도 남습니다.
+> - `Waitlist` 탭: 일시(KST)·이메일·플랜·주기·언어·구분(added/updated)·순번 **＋ `MailApp.sendEmail('wndhks95@gmail.com', …)`로 즉시 지메일 알림**
+> - `Usage` 탭: 일시(KST)·상품 URL·채널·언어·모드(`live`/`cache`/`fallback`)·URL 출처·AI 모델·추출 캐시 여부
+> - `Clicks` 탭: 일시(KST)·플랜·주기·언어 (대기 모달 플랜 클릭 카운트)
+> - Apps Script `doGet`(같은 `?k=<key>`): `op=setup`(탭·헤더 정리) · `op=peek&n=5`(최근 행) · `op=trim&w=..&u=..&c=..`(테스트 행 정리) · 기본은 행 수 상태 JSON.
 
 ### ✅ Vercel / Cloudflare Pages (정적 프론트만, 백엔드 없이)
 
@@ -225,11 +231,14 @@ DNS 전파는 보통 몇 분~최대 24시간입니다.
 | --- | --- | --- |
 | GET | `/` · `/index.html` | `index.html` 서빙 (Render 등 단일 서비스 배포용; Vercel/Cloudflare 정적 배포와 병행 가능) |
 | GET | `/healthz` | `{"ok": true}` — 호스팅 헬스 체크 (Render `healthCheckPath`) |
-| GET | `/api/load` | 고정 JSON `{"ok": true, "live_backend": true, ..., "channels": [...], "openai_configured": bool, "anthropic_configured": bool, "ai_provider": "anthropic\|openai\|fallback-rules", "beta_mode": bool, "daily_ip_limit": N, "rate_limit_window_seconds": 86400}` (타임스탬프·랜덤값 없음) |
+| GET | `/api/load` | 고정 JSON `{"ok": true, "live_backend": true, ..., "channels": [...], "openai_configured": bool, "anthropic_configured": bool, "ai_provider": "anthropic\|openai\|fallback-rules", "beta_mode": bool, "waitlist_file": true, "permanent_log_configured": bool, "daily_ip_limit": N, "rate_limit_window_seconds": 86400}` (타임스탬프·랜덤값 없음 · 웹훅 URL은 노출하지 않음) |
+| GET | `/api/stats` | 현재 서버 세션 누적 카운터 JSON: `analyze_total`, `analyze_by_mode`(`live`/`cache`/`fallback`), `analyze_ai`, `analyze_ai_fallback`, `waitlist_signups`, `waitlist_clicks`, `waitlist_clicks_by_plan`, `session_waitlist_signups`, `session_waitlist_clicks`, `permanent_log_configured`, `permanent_log_sent`, `permanent_log_failed`, `session_started_at`, `uptime_seconds`. 분석 카운터는 세션 메모리(재시작 시 초기화), 대기자 수는 `waitlist.json` 기준(영구 사본은 구글 시트) |
 | POST | `/api/analyze-url` | 요청 `{"url": "...", "lang": "en\|ko\|ja\|zh\|ar\|es\|fr\|de", "channel": "all\|reels\|tiktok\|shorts\|threads\|shopping\|amazon\|tiktok_shop\|x", "prompt": "선택 · 최대 400자"}` (모두 선택, 기본 `en`/`all`) → 10개 훅·25초 UGC 대본·경쟁사 불만 매트릭스를 요청 언어·채널에 맞춰 생성. **IP당 24시간 무료 AI 생성 `DAILY_IP_LIMIT`회(기본 5) 초과 시 HTTP 429 + `{"ok": false, "error": "rate_limit", "message": "...", "limit": 5, "used": 5, "retry_after": 초}`** 를 반환하고 Claude/OpenAI를 호출하지 않음 |
 | POST | `/api/contact` | 요청 `{"name", "email", "topic", "message"}` → 유효성 검증 후 접수 번호 `HF-YYYYMMDD-XXXX`와 `support_email` 반환 (오류 시 400 + `fields`) |
 | GET | `/api/waitlist` | 베타 집계만 반환: `{"ok": true, "beta_mode": true, "signup_count": N, "clicks": {"growth": n, "scale": n, "free": n, "undecided": n, "total": n}}` (이메일은 노출하지 않음) |
-| POST | `/api/waitlist` | 요청 `{"event": "click\|signup", "plan": "growth\|scale\|free\|undecided", "email": "...", "cycle": "monthly\|annual", "lang": "en|..."}` → `waitlist.json`에 기록. `click`은 플랜 클릭 카운트만 증가, `signup`은 이메일·플랜·시각(UTC ISO)을 저장(같은 이메일은 중복 없이 갱신)하고 대기 순번(`position`)을 반환. 잘못된 이메일은 400 + `fields.email` |
+| POST | `/api/waitlist` | 요청 `{"event": "click\|signup", "plan": "growth\|scale\|free\|undecided", "email": "...", "cycle": "monthly\|annual", "lang": "en|..."}` → `waitlist.json`에 기록 + (설정 시) `PERMANENT_LOG_WEBHOOK`으로 비동기 전송(가입 시 구글 시트 기록 및 지메일 알림). `click`은 플랜 클릭 카운트만 증가, `signup`은 이메일·플랜·시각(UTC ISO)을 저장(같은 이메일은 중복 없이 갱신)하고 대기 순번(`position`)을 반환. 잘못된 이메일은 400 + `fields.email` |
+
+- **영구 로그 웹훅(비동기)**: `PERMANENT_LOG_WEBHOOK`이 설정되어 있으면 `POST /api/waitlist`(signup/click)와 `POST /api/analyze-url` 성공 응답 직전에 `_permanent_log()`가 백그라운드 스레드로 `requests.post(url, json=payload, timeout=5)`를 보냅니다(응답 지연·실패 없음, 결과는 `/api/stats`의 `permanent_log_sent`/`permanent_log_failed`로 확인). payload: `waitlist_signup`(ts·email·plan·cycle·lang·status·position) · `waitlist_click`(ts·plan·cycle·lang) · `analyze_url`(ts·url·channel·lang·mode·url_source·ai_model·cached). `mode`는 추출 캐시 히트=`cache`, 새로 읽은 실제 페이지=`live`, URL 슬러그 폴백=`fallback`.
 
 - **채널 선택 (9개)**: `all`은 통합 버전(기본값, 기존 10개 혼합 세트), `reels` 인스타 릴스(저장·공유/비주얼), `tiktok` 1–2초 직관 UGC, `shorts` 유튜브 쇼츠(궁금증·결론 예고), `amazon` 아마존 상세페이지/A+ 카피(상단 헤드라인·불만 반박 불릿·비교 포인트·별점 방어), `tiktok_shop` 틱톡샵 쇼퍼블 영상(장바구니 태그 클릭·실시간 품절/할인 FOMO·3초 데모 → 체크아웃), `shopping`=**Shopify · Store**(자사몰 · 쿠팡/네이버 상세페이지: 히어로 헤드라인·혜택 불릿·비교표·리뷰 증거·재고 안내), `threads` 텍스트 훅, `x` X(트위터) 타래 1번 트윗·뜨거운 감자·북마크 리스트. 기존 `Shopping Shorts` 대신 `TikTok Shop`·`Shopify · Store`로 정리해 중복을 없앴습니다.
 - **칩 라벨**: `All-in-One` / `Instagram Reels` / `TikTok` / `YouTube Shorts` / `Amazon` / `TikTok Shop` / `Shopify · Store` / `Threads` / `X` (한국어: 통합 버전 / 인스타 릴스 / 틱톡 / 유튜브 쇼츠 / 아마존 / 틱톡샵 / 자사몰 · 쿠팡/네이버 / 쓰레드 / X).
@@ -270,5 +279,6 @@ DNS 전파는 보통 몇 분~최대 24시간입니다.
 - 채널·OpenAI: `python3 scratch/hookflow-channel/test_channel.py`
 - Anthropic(Claude) 연동(모킹): `python3 scratch/hookflow-channel/test_anthropic.py`
 - IP당 일일 횟수 제한: `python3 scratch/hookflow-channel/test_rate_limit.py` (5회 허용→6회 429·Claude 미호출, XFF 첫 IP·remote_addr, 캐시 히트 무료, 키 없음 무제한, 400 무차감, `/healthz`·`/api/load`·`/api/waitlist` 개방, 24시간 창 만료, `DAILY_IP_LIMIT` 덮어쓰기·0 해제, 동시 요청 원자성)
+- 영구 로그 웹훅·통계: `python3 scratch/hookflow-log-webhook/test_permanent_log.py` (로컬 목 웹훅 2.5초 지연에도 응답 즉시 반환, signup/click/analyze_url payload 검증, `mode` live/cache/fallback, 웹훅 실패 시 실패 카운트, `/api/stats` 카운터, 웹훅 URL 비노출)
 - 확장 기능: `python3 scratch/hookflow-channel/test_extended.py` (8개 언어 × 9개 채널, custom prompt, `/api/contact`, 칩·i18n·모달 마크업 검증)
 - 프론트엔드(과거 기록): `node --check scratch/hf-i18n/app.js`, `node scratch/hf-i18n/smoke.js`, `node scratch/hf-i18n/flow.js`, `node scratch/hf-i18n/live.js`
